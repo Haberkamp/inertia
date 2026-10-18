@@ -2,6 +2,7 @@ import { isEqual } from 'es-toolkit'
 import { get, set } from 'es-toolkit/compat'
 import { router } from '.'
 import dialog from './dialog'
+import { environment } from './environment'
 import { eventHandler } from './eventHandler'
 import {
   fireBeforeUpdateEvent,
@@ -55,7 +56,7 @@ export class Response {
     const { method, url } = this.requestParams.all()
 
     // A QUERY prefetch may carry a different body than the current page, so it's only used once visited
-    if (method !== 'query' && isSameUrlWithoutHash(url, window.location)) {
+    if (method !== 'query' && isSameUrlWithoutHash(url, environment.location())) {
       this.handle()
     }
   }
@@ -258,10 +259,10 @@ export class Response {
         preserveScroll: this.requestParams.all().preserveScroll === true,
       })
 
-      if (isSameUrlWithoutHash(window.location, url)) {
-        window.location.reload()
+      if (isSameUrlWithoutHash(environment.location(), url)) {
+        environment.history().reload()
       } else {
-        window.location.href = url.href
+        environment.history().assign(url.href)
       }
     } catch (error) {
       return false

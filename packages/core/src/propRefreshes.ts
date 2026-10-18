@@ -1,4 +1,5 @@
 import { get } from 'es-toolkit/compat'
+import { environment } from './environment'
 import { RefreshFilter, visitRefreshesProp } from './partialReload'
 import { ActiveVisit, Page } from './types'
 import { isSameUrlWithoutQueryOrHash } from './url'
@@ -21,7 +22,7 @@ export const trackPropRefresh = (visit: ActiveVisit): void => {
     return
   }
 
-  if (!isSameUrlWithoutQueryOrHash(visit.url, window.location)) {
+  if (!isSameUrlWithoutQueryOrHash(visit.url, environment.location())) {
     return
   }
 
