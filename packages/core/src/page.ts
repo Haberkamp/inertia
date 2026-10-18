@@ -101,6 +101,7 @@ class CurrentPage {
     this.componentId = {}
 
     const componentId = this.componentId
+    const generation = environment.generation()
 
     if (page.clearHistory) {
       history.clear()
@@ -142,6 +143,11 @@ class CurrentPage {
       return new Promise<void>((resolve) =>
         replace ? history.replaceState(pageForHistory, resolve) : history.pushState(pageForHistory, resolve),
       ).then(() => {
+        if (generation !== environment.generation()) {
+          // The test scope this page was set in has been disposed
+          return
+        }
+
         const isNewComponent = !this.isTheSame(page)
 
         if (!isNewComponent && Object.keys(page.props.errors || {}).length > 0) {
@@ -216,7 +222,13 @@ class CurrentPage {
     // A restored history entry supersedes any page update still resolving its component
     this.componentId = {}
 
+    const generation = environment.generation()
+
     return this.resolve(page.component, page).then((component) => {
+      if (generation !== environment.generation()) {
+        return
+      }
+
       this.cleared = false
       this.assignPage(page)
       history.setCurrent(page)
@@ -226,6 +238,13 @@ class CurrentPage {
 
   public clear(): void {
     this.cleared = true
+  }
+
+  /**
+   * Forgets the current page and everything waiting on it. Only used when switching between isolated test scopes.
+   */
+  public reset(): void {
+    Object.assign(this, new CurrentPage())
   }
 
   public isCleared(): boolean {
@@ -273,7 +292,13 @@ class CurrentPage {
   public setPropsQuietly(props: Page['props']): Promise<unknown> {
     this.page = { ...this.page, props }
 
+    const generation = environment.generation()
+
     return this.resolve(this.page.component, this.page).then((component) => {
+      if (generation !== environment.generation()) {
+        return
+      }
+
       return this.swap({ component, page: this.page, preserveState: true, viewTransition: false })
     })
   }
