@@ -1,5 +1,5 @@
 {
-  "include": ["src/index.ts", "src/server.ts", "src/echo.ts"],
+  "include": ["src/index.ts", "src/server.ts", "src/echo.ts", "src/testing.ts"],
   "compilerOptions": {
     "rootDir": "src",
     "noEmitOnError": true,
