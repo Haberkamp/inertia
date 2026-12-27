@@ -1,6 +1,7 @@
 import { config } from './config'
 import { environment, MemoryHistory, MemoryStorage } from './environment'
 import { eventHandler } from './eventHandler'
+import { snapshotHead } from './head'
 import { history } from './history'
 import { http } from './http'
 import { HttpCancelledError, HttpResponseError } from './httpErrors'
@@ -108,6 +109,37 @@ export function activeTestScope(): TestScope | null {
   return activeScope
 }
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && Object.getPrototypeOf(value) === Object.prototype
+
+const mergeProps = (defaults: Record<string, unknown>, overrides: Record<string, unknown>): Record<string, unknown> =>
+  Object.fromEntries(
+    [...new Set([...Object.keys(defaults), ...Object.keys(overrides)])].map((key) => [
+      key,
+      isPlainObject(defaults[key]) && isPlainObject(overrides[key])
+        ? mergeProps(defaults[key], overrides[key])
+        : key in overrides
+          ? overrides[key]
+          : defaults[key],
+    ]),
+  )
+
+/**
+ * @internal Merges a story's page into the decorator's defaults. Props merge deeply, so a story
+ * can override one shared prop like `auth.user` and keep the rest. Arrays are replaced, not merged.
+ */
+export function mergeTestPages(defaults: TestPage = {}, overrides: TestPage = {}): TestPage {
+  return { ...defaults, ...overrides, props: mergeProps(defaults.props ?? {}, overrides.props ?? {}) }
+}
+
+/** Inertia's error modal lives outside the app, so it has to be removed along with the scope. */
+const removeErrorDialogs = () => {
+  document.querySelectorAll<HTMLDialogElement>('dialog#inertia-error-dialog').forEach((dialog) => {
+    dialog.close()
+    dialog.remove()
+  })
+}
+
 const resetState = (router: Router) => {
   // Listeners go first, so nothing from the previous scope hears its own requests being cancelled
   eventHandler.reset()
@@ -136,6 +168,7 @@ export function createTestScope(router: Router, { url = '/', server }: TestScope
   const restoreConfig = config.snapshot()
   const restoreHttpHandlers = httpHandlers.snapshot()
   const httpClient = http.getClient()
+  const restoreHead = snapshotHead()
   const memoryHistory = new MemoryHistory(url)
   const sessionStorage = new MemoryStorage()
 
@@ -166,6 +199,8 @@ export function createTestScope(router: Router, { url = '/', server }: TestScope
       restoreConfig()
       restoreHttpHandlers()
       http.setClient(httpClient)
+      removeErrorDialogs()
+      restoreHead()
     },
   }
 
