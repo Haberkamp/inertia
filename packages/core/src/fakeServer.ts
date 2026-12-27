@@ -40,8 +40,20 @@ export type FakeResult = FakePage | FakeResponse
 
 export type FakeHandler = (request: FakeRequest) => FakeResult | Promise<FakeResult>
 
+/**
+ * A route that validates its request before handling it. Precognition requests only run
+ * `validate`, the way Laravel only runs a form request's rules for them.
+ */
+export interface FakeRoute {
+  /** Returns the request's validation errors, or nothing when it passes. */
+  validate: (request: FakeRequest) => Errors | null | undefined | void | Promise<Errors | null | undefined | void>
+  handle: FakeHandler | FakeResult
+}
+
+export type FakeRouteDefinition = FakeHandler | FakeResult | FakeRoute
+
 /** Routes keyed by `'METHOD /path/:param'`. A key without a method matches GET requests. */
-export type FakeRoutes = Record<string, FakeHandler | FakeResult>
+export type FakeRoutes = Record<string, FakeRouteDefinition>
 
 export interface FakeServerOptions {
   /** Milliseconds to wait before responding, to see loading states. */
@@ -52,8 +64,11 @@ export interface FakeServer extends HttpClient {
   /** Every request the server received, in order. */
   readonly requests: FakeRequestLog[]
   /** Adds a route, or replaces one with the same key. */
-  route(key: string, handler: FakeHandler | FakeResult): void
+  route(key: string, handler: FakeRouteDefinition): void
 }
+
+/** Browsers give up after 20 redirects, and so does the fake server. */
+const MAX_REDIRECTS = 20
 
 type FlashOption = { flash?: Page['flash'] }
 
@@ -172,11 +187,22 @@ type CompiledRoute = {
   method: string
   pattern: RegExp
   names: string[]
-  handler: FakeHandler | FakeResult
+  handler: FakeRouteDefinition
 }
 
-const compileRoute = (key: string, handler: FakeHandler | FakeResult): CompiledRoute => {
-  const [method, path] = key.includes(' ') ? key.split(/\s+/, 2) : ['GET', key]
+const isFakeRoute = (value: unknown): value is FakeRoute =>
+  typeof value === 'object' && value !== null && typeof (value as FakeRoute).validate === 'function'
+
+const compileRoute = (key: string, handler: FakeRouteDefinition): CompiledRoute => {
+  const [method, path] = key.trim().includes(' ') ? key.trim().split(/\s+/, 2) : ['GET', key.trim()]
+
+  if (!path.startsWith('/') || /[?#]/.test(path)) {
+    throw new Error(
+      `The fake server route "${key}" is invalid. A route path starts with "/" and has no query string or hash; ` +
+        'read query parameters from `request.query` instead.',
+    )
+  }
+
   const names: string[] = []
   const source = path
     .replace(/\/+$/, '')
@@ -204,6 +230,53 @@ const wait = (ms: number, signal?: AbortSignal) =>
     })
   })
 
+const decodeParam = (value: string): string => {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    // Like Laravel's router, a malformed escape sequence is passed on as it is
+    return value
+  }
+}
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+
+  const prototype = Object.getPrototypeOf(value)
+
+  return prototype === Object.prototype || prototype === null
+}
+
+type PartialRequest = NonNullable<FakeRequest['partial']>
+
+const isSameOrDescendant = (path: string, parent: string): boolean => path === parent || path.startsWith(`${parent}.`)
+
+/**
+ * Like inertia-laravel, a dot path is sent when it matches an `only` path, sits below one,
+ * or leads to one, unless it matches an `except` path or sits below one.
+ */
+const isRequested = (path: string, { only, except }: PartialRequest): boolean =>
+  (!only || only.some((candidate) => isSameOrDescendant(path, candidate) || candidate.startsWith(`${path}.`))) &&
+  !except?.some((candidate) => isSameOrDescendant(path, candidate))
+
+/** Whether the partial request picks or drops paths inside this one, so its value has to be filtered too. */
+const isNarrowedBelow = (path: string, { only, except }: PartialRequest): boolean =>
+  !!except?.some((candidate) => candidate.startsWith(`${path}.`)) ||
+  (!!only?.some((candidate) => candidate.startsWith(`${path}.`)) &&
+    !only.some((candidate) => isSameOrDescendant(path, candidate)))
+
+const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`)
+
+const describeError = (error: unknown): string => {
+  if (!(error instanceof Error)) {
+    return String(error)
+  }
+
+  return error.stack?.includes(error.message) ? error.stack : `${error.name}: ${error.message}\n${error.stack ?? ''}`
+}
+
 /**
  * An HTTP client that answers requests with route handlers instead of a server,
  * following the Inertia protocol.
@@ -212,7 +285,7 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
   const compiled = new Map<string, CompiledRoute>()
   const requests: FakeRequestLog[] = []
 
-  const route = (key: string, handler: FakeHandler | FakeResult) => {
+  const route = (key: string, handler: FakeRouteDefinition) => {
     const route = compileRoute(key, handler)
 
     compiled.set(`${route.method} ${route.pattern.source}`, route)
@@ -220,17 +293,17 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
 
   Object.entries(routes).forEach(([key, handler]) => route(key, handler))
 
-  const match = (method: string, path: string) => {
-    // Like most routers, a static route like /users/create wins over /users/:id
-    const candidates = [...compiled.values()].sort((a, b) => a.names.length - b.names.length)
+  const routePath = (url: URL) => url.pathname.replace(/\/+$/, '') || '/'
 
-    for (const candidate of candidates) {
+  // Like most routers, a static route like /users/create wins over /users/:id
+  const candidates = () => [...compiled.values()].sort((a, b) => a.names.length - b.names.length)
+
+  const match = (method: string, path: string) => {
+    for (const candidate of candidates()) {
       const matches = candidate.method === method ? candidate.pattern.exec(path) : null
 
       if (matches) {
-        const params = Object.fromEntries(
-          candidate.names.map((name, index) => [name, decodeURIComponent(matches[index + 1])]),
-        )
+        const params = Object.fromEntries(candidate.names.map((name, index) => [name, decodeParam(matches[index + 1])]))
 
         return { route: candidate, params }
       }
@@ -238,6 +311,14 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
 
     return null
   }
+
+  const allowedMethods = (path: string): string[] => [
+    ...new Set(
+      candidates()
+        .filter((candidate) => candidate.pattern.test(path))
+        .map((candidate) => candidate.method.toUpperCase()),
+    ),
+  ]
 
   const createRequest = (config: HttpRequestConfig, method: FakeRequest['method'], url: URL): FakeRequest => {
     const headers = normalizeHeaders(config.headers)
@@ -271,30 +352,46 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
     headers,
   })
 
-  const renderPage = (request: FakeRequest, result: FakePage, flash?: Page['flash']): HttpResponse => {
-    const partial = request.partial?.component === result.component ? request.partial : null
-    const deferredProps: Record<string, string[]> = {}
-    const props: PageProps = {}
+  const resolveProps = async (
+    props: PageProps,
+    partial: PartialRequest | null,
+    deferredProps: Record<string, string[]>,
+    prefix = '',
+  ): Promise<PageProps> => {
+    const resolved: PageProps = {}
 
-    Object.entries(result.props ?? {}).forEach(([key, value]) => {
+    for (const [key, value] of Object.entries(props)) {
+      const path = prefix ? `${prefix}.${key}` : key
+
       if (partial) {
-        const requested = partial.only ? partial.only.includes(key) : true
-        const excepted = partial.except?.includes(key) ?? false
-
-        if (!requested || excepted) {
-          return
+        if (!isRequested(path, partial)) {
+          continue
         }
       } else if (isLazyProp(value)) {
         if (value[lazyProp] === 'defer') {
-          deferredProps[value.group] = [...(deferredProps[value.group] ?? []), key]
+          deferredProps[value.group] = [...(deferredProps[value.group] ?? []), path]
         }
 
-        return
+        continue
       }
 
-      const resolved = isLazyProp(value) ? value.resolve() : value
-      props[key] = typeof resolved === 'function' ? resolved() : resolved
-    })
+      const lazyValue = isLazyProp(value) ? value.resolve() : value
+      let result = await (typeof lazyValue === 'function' ? lazyValue() : lazyValue)
+
+      if (partial && isPlainObject(result) && isNarrowedBelow(path, partial)) {
+        result = await resolveProps(result, partial, deferredProps, path)
+      }
+
+      resolved[key] = result
+    }
+
+    return resolved
+  }
+
+  const renderPage = async (request: FakeRequest, result: FakePage, flash?: Page['flash']): Promise<HttpResponse> => {
+    const partial = request.partial?.component === result.component ? request.partial : null
+    const deferredProps: Record<string, string[]> = {}
+    const props = await resolveProps(result.props ?? {}, partial, deferredProps)
 
     const page: Page = {
       url: request.url.pathname + request.url.search,
@@ -314,7 +411,42 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
     })
   }
 
-  const respondTo = async (request: FakeRequest, result: FakeResult): Promise<HttpResponse> => {
+  const checkResult = (result: unknown, request: FakeRequest): FakeResult => {
+    const name = `${request.method.toUpperCase()} ${request.path}`
+
+    if (typeof result !== 'object' || result === null) {
+      throw new Error(
+        `The fake server route for ${name} returned ${String(result)}. ` +
+          'Return a page such as { component, props }, or a response such as redirect() or json().',
+      )
+    }
+
+    if (request.inertia && !isFakeResponse(result) && typeof (result as FakePage).component !== 'string') {
+      throw new Error(
+        `The fake server route for ${name} returned a page without a component. ` +
+          "Inertia needs one, such as { component: 'Users/Index', props }.",
+      )
+    }
+
+    return result as FakeResult
+  }
+
+  const runRoute = async (definition: FakeRouteDefinition, request: FakeRequest): Promise<FakeResult> => {
+    if (!isFakeRoute(definition)) {
+      return checkResult(typeof definition === 'function' ? await definition(request) : definition, request)
+    }
+
+    const failed = ((await definition.validate(request)) || {}) as Errors
+
+    if (Object.keys(failed).length > 0 || request.precognitive) {
+      // A Precognition request stops after validation, so the handler and its side effects never run
+      return errors(failed)
+    }
+
+    return runRoute(definition.handle, request)
+  }
+
+  const respondTo = async (request: FakeRequest, result: FakeResult, chain: string[] = []): Promise<HttpResponse> => {
     if (request.precognitive) {
       if (isFakeResponse(result) && result.type === 'errors') {
         const relevant = request.validateOnly
@@ -347,7 +479,7 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
           ? httpResponse(409, '', { 'x-inertia-location': result.url })
           : httpResponse(302, '', { location: result.url })
       case 'redirect':
-        return follow(request, result.url ?? currentPage.get().url, result.flash)
+        return follow(request, result.url ?? currentPage.get().url, chain, result.flash)
       case 'errors': {
         const errors = (
           request.errorBag ? { [request.errorBag]: result.errors } : result.errors
@@ -359,7 +491,7 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
           })
         }
 
-        return follow(request, currentPage.get().url, result.flash, errors)
+        return follow(request, currentPage.get().url, chain, result.flash, errors)
       }
     }
   }
@@ -368,10 +500,26 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
   const follow = async (
     original: FakeRequest,
     to: string,
+    chain: string[],
     flash?: Page['flash'],
     errors?: Page['props']['errors'],
   ): Promise<HttpResponse> => {
     const url = new URL(to, original.url)
+    const visited =
+      chain.length > 0 ? chain : [`${original.method.toUpperCase()} ${original.path}${original.url.search}`]
+    const next = [...visited, `GET ${url.pathname}${url.search}`]
+
+    if (url.origin !== original.url.origin) {
+      throw new Error(
+        `redirect() can't leave the app for ${url.href}, because browsers block cross-origin redirects of Inertia ` +
+          `requests. Return location('${url.href}') instead, like Inertia::location().`,
+      )
+    }
+
+    if (next.length - 1 > MAX_REDIRECTS) {
+      throw new Error(`Too many redirects (more than ${MAX_REDIRECTS}): ${next.join(' → ')}`)
+    }
+
     const request: FakeRequest = {
       ...createRequest({ method: 'get', url: url.href, headers: {} }, 'get', url),
       headers: Object.fromEntries(
@@ -382,10 +530,10 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
       inertia: original.inertia,
     }
 
-    const matched = match('get', url.pathname.replace(/\/+$/, '') || '/')
+    const matched = match('get', routePath(url))
     const current = currentPage.get()
     const result: FakeResult | null = matched
-      ? await resolveResult(matched.route.handler, { ...request, params: matched.params })
+      ? await runRoute(matched.route.handler, { ...request, params: matched.params })
       : current && hrefToUrl(current.url).href === url.href
         ? // Without a route for the page we came from, render it again as it is
           { ...current, props: { ...current.props } }
@@ -401,18 +549,15 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
       return renderPage(request, { ...result, props: { ...result.props, errors } }, flash)
     }
 
-    return isFakeResponse(result) ? respondTo(request, result) : renderPage(request, result, flash)
+    return isFakeResponse(result) ? respondTo(request, result, next) : renderPage(request, result, flash)
   }
-
-  const resolveResult = async (handler: FakeHandler | FakeResult, request: FakeRequest): Promise<FakeResult> =>
-    typeof handler === 'function' ? handler(request) : handler
 
   const notFound = (request: FakeRequest): HttpResponse =>
     httpResponse(
       404,
-      `No route in the fake server matches ${request.method.toUpperCase()} ${request.path}. Routes: ${
-        [...compiled.values()].map((route) => route.key).join(', ') || 'none'
-      }`,
+      `No route in the fake server matches ${request.method.toUpperCase()} ${
+        request.url.origin === window.location.origin ? request.path : request.url.href
+      }. Routes: ${[...compiled.values()].map((route) => route.key).join(', ') || 'none'}`,
       { 'content-type': 'text/plain' },
     )
 
@@ -435,31 +580,67 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
     Object.entries(config.params ?? {}).forEach(([key, value]) => url.searchParams.set(key, String(value)))
 
     const request = createRequest(config, method, url)
-    const matched = match(method, url.pathname.replace(/\/+$/, '') || '/')
     const entry: FakeRequestLog = { ...request, status: 404 }
 
     requests.push(entry)
 
-    if (!matched) {
+    // Routes describe the app's own server, so requests to other origins never match them
+    if (url.origin !== window.location.origin) {
       return notFound(request)
     }
 
-    const result = await resolveResult(matched.route.handler, { ...request, params: matched.params })
-    entry.params = matched.params
+    const path = routePath(url)
+    const matched = match(method, path)
 
-    if (config.signal?.aborted) {
-      throw new HttpCancelledError('Request was cancelled', config.url)
+    if (!matched) {
+      const allowed = allowedMethods(path)
+
+      if (allowed.length === 0) {
+        return notFound(request)
+      }
+
+      entry.status = 405
+
+      return httpResponse(
+        405,
+        `The ${method.toUpperCase()} method is not supported for ${request.path}. Supported methods: ${allowed.join(', ')}.`,
+        { allow: allowed.join(', '), 'content-type': 'text/plain' },
+      )
     }
 
-    const response = await respondTo({ ...request, params: matched.params }, result)
-    entry.status =
-      request.inertia && !request.precognitive && isFakeResponse(result) && ['redirect', 'errors'].includes(result.type)
-        ? ['put', 'patch', 'delete'].includes(method)
-          ? 303
-          : 302
-        : response.status
+    const routed = { ...request, params: matched.params }
+    entry.params = matched.params
 
-    return response
+    try {
+      const result = await runRoute(matched.route.handler, routed)
+
+      if (config.signal?.aborted) {
+        throw new HttpCancelledError('Request was cancelled', config.url)
+      }
+
+      const response = await respondTo(routed, result)
+      entry.status =
+        request.inertia &&
+        !request.precognitive &&
+        isFakeResponse(result) &&
+        ['redirect', 'errors'].includes(result.type)
+          ? ['put', 'patch', 'delete'].includes(method)
+            ? 303
+            : 302
+          : response.status
+
+      return response
+    } catch (error) {
+      if (error instanceof HttpCancelledError) {
+        throw error
+      }
+
+      // Like a real server, log the exception and answer with an error page, which Inertia shows in its modal
+      console.error(error)
+      entry.status = 500
+
+      return httpResponse(500, `<pre>${escapeHtml(describeError(error))}</pre>`, { 'content-type': 'text/html' })
+    }
   }
 
   return {

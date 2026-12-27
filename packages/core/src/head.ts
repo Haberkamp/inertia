@@ -91,6 +91,21 @@ const Renderer = {
   }, 1),
 }
 
+/**
+ * @internal Lets a test scope undo the head changes its app made: the title, and the
+ * elements Inertia added, including an update still waiting to be written.
+ */
+export function snapshotHead(): VoidFunction {
+  const title = document.title
+  const existing = new Set(document.head.querySelectorAll('[data-inertia]'))
+
+  return () => {
+    Renderer.update.cancel()
+    document.head.querySelectorAll('[data-inertia]').forEach((element) => existing.has(element) || element.remove())
+    document.title = title
+  }
+}
+
 export default function createHeadManager(
   isServer: boolean,
   titleCallback: (title: string) => string,

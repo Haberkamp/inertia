@@ -17,6 +17,8 @@ export {
   type FakeRequest,
   type FakeRequestLog,
   type FakeResult,
+  type FakeRoute,
+  type FakeRouteDefinition,
   type FakeRoutes,
   type FakeServer,
   type FakeServerOptions,
