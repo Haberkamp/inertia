@@ -1,6 +1,7 @@
 // Public entry for `@inertiajs/react/testing`. Import the adapter's runtime code only through './index',
 // so the bundled entry shares the adapter's state instead of bundling a second copy of it.
-import { HttpClient, Page, PageProps, TestPage, TestScope, testScopes } from '@inertiajs/core'
+import { HttpClient, mergeTestPages, Page, PageProps, TestPage, TestScope, testScopes } from '@inertiajs/core'
+import { isEqual } from 'es-toolkit'
 import { createElement, Fragment, ReactElement, ReactNode, useEffect, useRef, useState } from 'react'
 import type { InertiaAppProps } from './App'
 import { App } from './index'
@@ -42,31 +43,18 @@ const makePage = (page: TestPage = {}): Page =>
 const unwrap = (module: ReactComponent | { default: ReactComponent }): ReactComponent =>
   'default' in module ? module.default : module
 
-/**
- * Renders Inertia without a server. Each app runs in its own isolated scope with in-memory
- * history and session storage, so tests and stories can't affect each other.
- */
-export function InertiaTestApp<SharedProps extends PageProps = PageProps>({
-  page: pageOverrides,
+type TestAppProps = Omit<InertiaTestAppProps, 'page' | 'server'> & { initialPage: Page }
+
+/** One app inside one scope. A new scope remounts it through its key. */
+function TestApp({
+  initialPage,
   component,
   resolve,
   children,
-  server,
   titleCallback,
   defaultLayout,
-}: InertiaTestAppProps<SharedProps>): ReactElement {
-  const owner = useRef({}).current
-  const booted = useRef<{ scope: TestScope; page: Page; key: number } | null>(null)
-
-  // The scope has to exist before <App> renders, as that's when the router initializes
-  const scope = testScopes.acquire(owner, { url: pageOverrides?.url ?? '/', server })
-
-  if (booted.current?.scope !== scope) {
-    // A new scope needs a fresh <App>, as the old one holds the previous scope's page
-    booted.current = { scope, page: makePage(pageOverrides as TestPage), key: nextAppKey++ }
-  }
-
-  const initialPage = booted.current.page
+}: TestAppProps): ReactElement {
+  const pending = useRef<Promise<ReactComponent | { default: ReactComponent }> | null>(null)
 
   // Like createInertiaApp, the initial page component is resolved before the app renders
   const [initialComponent, setInitialComponent] = useState<ReactComponent | null>(() => {
@@ -80,22 +68,28 @@ export function InertiaTestApp<SharedProps extends PageProps = PageProps>({
 
     const resolved = resolve(initialPage.component, initialPage)
 
-    return resolved instanceof Promise ? null : unwrap(resolved)
-  })
-
-  useEffect(() => {
-    if (!initialComponent && resolve) {
-      Promise.resolve(resolve(initialPage.component, initialPage)).then((resolved) =>
-        setInitialComponent(() => unwrap(resolved)),
-      )
+    if (resolved instanceof Promise) {
+      // Strict Mode calls this twice, so a rejection of the copy that isn't awaited must not go unhandled
+      resolved.catch(() => {})
+      pending.current = resolved
+      return null
     }
-  }, [])
+
+    return unwrap(resolved)
+  })
+  const [failure, setFailure] = useState<{ error: unknown } | null>(null)
 
   useEffect(() => {
-    testScopes.mount(owner)
-
-    return () => testScopes.release(owner)
+    pending.current?.then(
+      (resolved) => setInitialComponent(() => unwrap(resolved)),
+      (error) => setFailure({ error }),
+    )
   }, [])
+
+  if (failure) {
+    // Thrown while rendering, so error boundaries see a page component that failed to load
+    throw failure.error
+  }
 
   const resolveComponent = async (name: string, page?: Page): Promise<ReactComponent> => {
     if (resolve) {
@@ -118,7 +112,6 @@ export function InertiaTestApp<SharedProps extends PageProps = PageProps>({
   }
 
   return createElement(App, {
-    key: booted.current.key,
     initialPage,
     initialComponent,
     resolveComponent,
@@ -126,6 +119,47 @@ export function InertiaTestApp<SharedProps extends PageProps = PageProps>({
     defaultLayout,
     children: children !== undefined ? () => children : undefined,
   } as InertiaAppProps)
+}
+
+/**
+ * Renders Inertia without a server. Each app runs in its own isolated scope with in-memory
+ * history and session storage, so tests and stories can't affect each other. Rendering it
+ * again with another `page` or `server` starts a new app.
+ */
+export function InertiaTestApp<SharedProps extends PageProps = PageProps>({
+  page: pageOverrides,
+  server,
+  ...props
+}: InertiaTestAppProps<SharedProps>): ReactElement {
+  const instance = useRef<{ owner: object; page?: TestPage<SharedProps>; server?: HttpClient } | null>(null)
+
+  if (!instance.current || instance.current.server !== server || !isEqual(instance.current.page, pageOverrides)) {
+    // Another page or server means another app, so the current scope makes way for a new one
+    if (instance.current) {
+      testScopes.release(instance.current.owner)
+    }
+
+    instance.current = { owner: {}, page: pageOverrides, server }
+  }
+
+  const { owner } = instance.current
+  const booted = useRef<{ scope: TestScope; page: Page; key: number } | null>(null)
+
+  // The scope has to exist before <App> renders, as that's when the router initializes
+  const scope = testScopes.acquire(owner, { url: pageOverrides?.url ?? '/', server })
+
+  if (booted.current?.scope !== scope) {
+    // A new scope needs a fresh <App>, as the old one holds the previous scope's page
+    booted.current = { scope, page: makePage(pageOverrides as TestPage), key: nextAppKey++ }
+  }
+
+  useEffect(() => {
+    testScopes.mount(owner)
+
+    return () => testScopes.release(owner)
+  }, [owner])
+
+  return createElement(TestApp, { key: booted.current.key, initialPage: booted.current.page, ...props })
 }
 
 let nextAppKey = 0
@@ -145,7 +179,7 @@ export function withInertia(defaults: Omit<InertiaTestAppProps, 'children'> = {}
     return createElement(InertiaTestApp, {
       ...defaults,
       ...options,
-      page: { ...defaults.page, ...options.page, props: { ...defaults.page?.props, ...options.page?.props } },
+      page: mergeTestPages(defaults.page, options.page),
       children: createElement(Story),
     } as InertiaTestAppProps)
   }

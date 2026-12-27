@@ -1,4 +1,4 @@
-import type { PageProps } from '@inertiajs/core'
+import { mergeTestPages, type PageProps } from '@inertiajs/core'
 import InertiaTestApp from './components/InertiaTestApp.svelte'
 import type { InertiaTestAppProps } from './components/InertiaTestApp.svelte'
 
@@ -22,7 +22,7 @@ export function withInertia(defaults: Omit<InertiaTestAppProps, 'children'> = {}
       props: {
         ...defaults,
         ...options,
-        page: { ...defaults.page, ...options.page, props: { ...defaults.page?.props, ...options.page?.props } },
+        page: mergeTestPages(defaults.page, options.page),
       } as InertiaTestAppProps,
     }
   }

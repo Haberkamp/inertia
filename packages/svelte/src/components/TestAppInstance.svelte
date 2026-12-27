@@ -1,10 +1,10 @@
 <script lang="ts">
   import type { Page } from '@inertiajs/core'
   import { testScopes } from '@inertiajs/core'
-  import type { ResolvedComponent } from '../types'
-  import type { InertiaTestAppProps } from './InertiaTestApp.svelte'
   import { onMount, setContext } from 'svelte'
+  import type { ResolvedComponent } from '../types'
   import App from './App.svelte'
+  import type { InertiaTestAppProps } from './InertiaTestApp.svelte'
   import TestChildren from './TestChildren.svelte'
 
   const props: InertiaTestAppProps & { owner: object } = $props()

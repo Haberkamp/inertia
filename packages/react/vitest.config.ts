@@ -8,7 +8,7 @@ export default defineConfig({
     browser: {
       enabled: true,
       headless: true,
-      provider: playwright(),
+      provider: playwright({ launchOptions: { args: ['--js-flags=--expose-gc'] } }),
       instances: [{ browser: 'chromium' }],
     },
   },
