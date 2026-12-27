@@ -26,71 +26,28 @@
 
 <script lang="ts">
   import { testScopes } from '@inertiajs/core'
-  import { onMount, setContext } from 'svelte'
-  import App from './App.svelte'
-  import TestChildren from './TestChildren.svelte'
+  import { isEqual } from 'es-toolkit'
+  import TestAppInstance from './TestAppInstance.svelte'
 
   const props: InertiaTestAppProps = $props()
 
-  const owner = {}
-
-  // The scope has to exist before <App> renders, as that's when the router initializes
+  // Plain variables, not state: they only remember which app is on screen
   // svelte-ignore state_referenced_locally
-  testScopes.acquire(owner, { url: props.page?.url ?? '/', server: props.server })
+  let current = { key: 0, owner: {}, page: props.page, server: props.server }
 
-  onMount(() => {
-    testScopes.mount(owner)
+  // Another page or server means another app. The old scope is released first to make way for it.
+  const instance = $derived.by(() => {
+    const { page, server } = props
 
-    return () => testScopes.release(owner)
+    if (current.server !== server || !isEqual($state.snapshot(current.page), $state.snapshot(page))) {
+      testScopes.release(current.owner)
+      current = { key: current.key + 1, owner: {}, page, server }
+    }
+
+    return current
   })
-
-  setContext('inertia:test-children', {
-    get children() {
-      return props.children
-    },
-  })
-
-  // svelte-ignore state_referenced_locally
-  const initialPage = {
-    component: 'Page',
-    url: '/',
-    version: null,
-    flash: {},
-    rescuedProps: [],
-    rememberedState: {},
-    ...props.page,
-    props: { errors: {}, ...props.page?.props },
-  } as Page
-
-  // svelte-ignore state_referenced_locally
-  const testPage: ResolvedComponent | null = props.children ? { default: TestChildren } : null
-
-  const resolveComponent = async (name: string, page?: Page): Promise<ResolvedComponent> => {
-    if (testPage) {
-      return testPage
-    }
-
-    if (props.resolve) {
-      return props.resolve(name, page)
-    }
-
-    if (props.component && name === initialPage.component) {
-      return props.component
-    }
-
-    throw new Error(`Inertia can't resolve the "${name}" page component. Pass a \`resolve\` prop to <InertiaTestApp>.`)
-  }
-
-  // Like createInertiaApp, the initial page component is resolved before the app renders
-  // svelte-ignore state_referenced_locally
-  let initialComponent = $state<ResolvedComponent | null>(testPage ?? props.component ?? null)
-
-  // svelte-ignore state_referenced_locally
-  if (!initialComponent) {
-    resolveComponent(initialPage.component, initialPage).then((component) => (initialComponent = component))
-  }
 </script>
 
-{#if initialComponent}
-  <App {initialPage} {initialComponent} {resolveComponent} defaultLayout={props.defaultLayout} serverRendered={false} />
-{/if}
+{#key instance.key}
+  <TestAppInstance {...props} owner={instance.owner} />
+{/key}

@@ -1,6 +1,7 @@
 // Public entry for `@inertiajs/vue3/testing`. Import the adapter's runtime code only through './index',
 // so the bundled entry shares the adapter's state instead of bundling a second copy of it.
-import { HttpClient, Page, PageProps, TestPage, testScopes } from '@inertiajs/core'
+import { HttpClient, mergeTestPages, Page, PageProps, TestPage, testScopes } from '@inertiajs/core'
+import { isEqual } from 'es-toolkit'
 import {
   defineComponent,
   getCurrentInstance,
@@ -10,6 +11,7 @@ import {
   onUnmounted,
   PropType,
   shallowRef,
+  toRaw,
   type Component,
   type DefineComponent,
 } from 'vue'
@@ -61,16 +63,18 @@ const unwrap = (module: ResolvedComponent | { default: ResolvedComponent }): Res
  * history and session storage, so tests and stories can't affect each other. Content in the
  * default slot is rendered instead of the page component.
  */
-export const InertiaTestApp = defineComponent({
-  name: 'InertiaTestApp',
-  props: {
-    page: { type: Object as PropType<InertiaTestAppProps['page']>, required: false },
-    component: { type: [Object, Function] as PropType<ResolvedComponent>, required: false },
-    resolve: { type: Function as PropType<ComponentResolver>, required: false },
-    server: { type: Object as PropType<HttpClient>, required: false },
-    titleCallback: { type: Function as PropType<InertiaAppProps['titleCallback']>, required: false },
-    defaultLayout: { type: Function as PropType<InertiaAppProps['defaultLayout']>, required: false },
-  },
+const testAppProps = {
+  page: { type: Object as PropType<InertiaTestAppProps['page']>, required: false },
+  component: { type: [Object, Function] as PropType<ResolvedComponent>, required: false },
+  resolve: { type: Function as PropType<ComponentResolver>, required: false },
+  server: { type: Object as PropType<HttpClient>, required: false },
+  titleCallback: { type: Function as PropType<InertiaAppProps['titleCallback']>, required: false },
+  defaultLayout: { type: Function as PropType<InertiaAppProps['defaultLayout']>, required: false },
+}
+
+const TestApp = defineComponent({
+  name: 'InertiaTestAppInstance',
+  props: { ...testAppProps, owner: { type: Object, required: true } },
   setup(props, { slots }) {
     const app = getCurrentInstance()?.appContext.app
 
@@ -78,7 +82,7 @@ export const InertiaTestApp = defineComponent({
       app.use(plugin)
     }
 
-    const owner = {}
+    const owner = props.owner
 
     // The scope has to exist before <App> sets up, as that's when the router initializes
     testScopes.acquire(owner, { url: props.page?.url ?? '/', server: props.server })
@@ -112,14 +116,26 @@ export const InertiaTestApp = defineComponent({
     // Like createInertiaApp, the initial page component is resolved before the app renders
     const initialComponent = shallowRef<ResolvedComponent | null>(slotPage ?? props.component ?? null)
 
+    const failure = shallowRef<{ error: unknown } | null>(null)
+
     if (!slotPage && !props.component) {
-      resolveComponent(initialPage.component, initialPage).then((component) => {
-        initialComponent.value = markRaw(component)
-      })
+      resolveComponent(initialPage.component, initialPage).then(
+        (component) => {
+          initialComponent.value = markRaw(component)
+        },
+        (error) => {
+          failure.value = { error }
+        },
+      )
     }
 
-    return () =>
-      initialComponent.value
+    return () => {
+      if (failure.value) {
+        // Thrown while rendering, so onErrorCaptured sees a page component that failed to load
+        throw failure.value.error
+      }
+
+      return initialComponent.value
         ? h(App, {
             initialPage,
             initialComponent: initialComponent.value as DefineComponent,
@@ -129,6 +145,32 @@ export const InertiaTestApp = defineComponent({
             serverRendered: false,
           })
         : null
+    }
+  },
+})
+
+/**
+ * Renders Inertia without a server. Each app runs in its own isolated scope with in-memory
+ * history and session storage, so tests and stories can't affect each other. Content in the
+ * default slot is rendered instead of the page component. Rendering it with another `page`
+ * or `server` starts a new app.
+ */
+export const InertiaTestApp = defineComponent({
+  name: 'InertiaTestApp',
+  props: testAppProps,
+  setup(props, { slots }) {
+    let current = { key: 0, owner: {}, page: props.page, server: props.server }
+
+    return () => {
+      if (current.server !== props.server || !isEqual(toRaw(current.page), toRaw(props.page))) {
+        // Another page or server means another app. Vue sets the new one up before the old one
+        // unmounts, so the old scope is released first to make way for it.
+        testScopes.release(current.owner)
+        current = { key: current.key + 1, owner: {}, page: props.page, server: props.server }
+      }
+
+      return h(TestApp, { ...props, owner: current.owner, key: current.key }, slots)
+    }
   },
 })
 
@@ -152,11 +194,7 @@ export function withInertia(defaults: InertiaTestAppProps = {}) {
           {
             ...defaults,
             ...options,
-            page: {
-              ...defaults.page,
-              ...options.page,
-              props: { ...defaults.page?.props, ...options.page?.props },
-            } as InertiaTestAppProps['page'],
+            page: mergeTestPages(defaults.page, options.page) as InertiaTestAppProps['page'],
           },
           { default: () => h(story()) },
         ),
