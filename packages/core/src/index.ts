@@ -97,4 +97,5 @@ export const testScopes = {
     testScopeOwnership.acquire(router, owner, options),
   mount: (owner: object): void => testScopeOwnership.mount(owner),
   release: (owner: object): void => testScopeOwnership.release(owner),
+  heldByOther: (owner: object): boolean => testScopeOwnership.heldByOther(owner),
 }

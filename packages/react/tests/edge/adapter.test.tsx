@@ -109,6 +109,29 @@ describe('mounting and unmounting', () => {
     await vi.waitFor(() => expect(text(second.container)).toMatch(/caught: .*already active/))
   })
 
+  it('takes over from an app it replaces in the same render, like a decorator keyed by its story', async () => {
+    const first = createFakeServer({ 'GET /x': { component: 'Title', props: { title: 'first' } } })
+    const second = createFakeServer({ 'GET /x': { component: 'Title', props: { title: 'second' } } })
+    const page = { component: 'Title', url: '/', props: { title: 'home' } }
+    const app = render(
+      <Boundary>
+        <InertiaTestApp key="a" page={page} resolve={() => Title} server={first} />
+      </Boundary>,
+    )
+    await vi.waitFor(() => expect(text(app.container)).toBe('home'))
+
+    app.rerender(
+      <Boundary>
+        <InertiaTestApp key="b" page={page} resolve={() => Title} server={second} />
+      </Boundary>,
+    )
+    await vi.waitFor(() => expect(text(app.container)).toBe('home'))
+    router.visit('/x')
+
+    await vi.waitFor(() => expect(text(app.container)).toBe('second'))
+    expect(first.requests).toEqual([])
+  })
+
   it('shows a new page when rerendered with different page props', async () => {
     const app = render(<InertiaTestApp page={{ component: 'Title', props: { title: 'one' } }} resolve={() => Title} />)
     await vi.waitFor(() => expect(text(app.container)).toBe('one'))

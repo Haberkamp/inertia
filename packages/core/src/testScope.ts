@@ -250,6 +250,14 @@ export const testScopeOwnership = {
     return scope
   },
 
+  /**
+   * Whether another owner that is on screen holds the scope. A component that replaces another in
+   * the same render sees this until the one it replaces unmounts and releases the scope.
+   */
+  heldByOther(owner: object): boolean {
+    return !!ownership && ownership.owner !== owner && ownership.mounted && !ownership.releaseTimer
+  },
+
   mount(owner: object): void {
     if (ownership?.owner === owner) {
       ownership.mounted = true

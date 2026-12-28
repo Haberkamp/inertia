@@ -2,7 +2,7 @@
 // so the bundled entry shares the adapter's state instead of bundling a second copy of it.
 import { HttpClient, mergeTestPages, Page, PageProps, TestPage, TestScope, testScopes } from '@inertiajs/core'
 import { isEqual } from 'es-toolkit'
-import { createElement, Fragment, ReactElement, ReactNode, useEffect, useRef, useState } from 'react'
+import { createElement, Fragment, ReactElement, ReactNode, useEffect, useReducer, useRef, useState } from 'react'
 import type { InertiaAppProps } from './App'
 import { App } from './index'
 import type { ReactComponent } from './types'
@@ -144,20 +144,37 @@ export function InertiaTestApp<SharedProps extends PageProps = PageProps>({
 
   const { owner } = instance.current
   const booted = useRef<{ scope: TestScope; page: Page; key: number } | null>(null)
+  const [, rerender] = useReducer((count: number) => count + 1, 0)
+  const scopeOptions = { url: pageOverrides?.url ?? '/', server }
+
+  // An app that replaces another in the same render, such as one under a new key, renders before
+  // the other unmounts, so it waits for that app to release the scope
+  const waiting = testScopes.heldByOther(owner)
 
   // The scope has to exist before <App> renders, as that's when the router initializes
-  const scope = testScopes.acquire(owner, { url: pageOverrides?.url ?? '/', server })
+  const scope = waiting ? null : testScopes.acquire(owner, scopeOptions)
 
-  if (booted.current?.scope !== scope) {
+  if (scope && booted.current?.scope !== scope) {
     // A new scope needs a fresh <App>, as the old one holds the previous scope's page
     booted.current = { scope, page: makePage(pageOverrides as TestPage), key: nextAppKey++ }
   }
 
   useEffect(() => {
+    if (waiting) {
+      // The replaced app has released the scope by now. If another app still holds it, two apps
+      // are on screen at once, and this throws.
+      testScopes.acquire(owner, scopeOptions)
+      rerender()
+    }
+
     testScopes.mount(owner)
 
     return () => testScopes.release(owner)
   }, [owner])
+
+  if (!booted.current) {
+    return createElement(Fragment)
+  }
 
   return createElement(TestApp, { key: booted.current.key, initialPage: booted.current.page, ...props })
 }
