@@ -67,6 +67,7 @@ export {
   type FakeHandler,
   type FakePage,
   type FakeRequest,
+  type FakeRequestFilter,
   type FakeRequestLog,
   type FakeResult,
   type FakeRoute,

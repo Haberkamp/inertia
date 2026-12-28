@@ -1,3 +1,4 @@
+import { isEqual } from 'es-toolkit'
 import { formDataToObject } from './formObject'
 import { http } from './http'
 import { HttpCancelledError, HttpResponseError } from './httpErrors'
@@ -60,11 +61,26 @@ export interface FakeServerOptions {
   delay?: number
 }
 
+/** Narrows `received()` to requests that sent all of these. */
+export interface FakeRequestFilter {
+  /** Body fields, each compared deeply. Fields left out may have any value. */
+  data?: Record<string, unknown>
+  /** Header values, by name in any case. Headers left out may have any value. */
+  headers?: Record<string, string>
+  /** The props a partial reload asked for, in any order. */
+  partial?: string[]
+}
+
 export interface FakeServer extends HttpClient {
   /** Every request the server received, in order. */
   readonly requests: FakeRequestLog[]
   /** Adds a route, or replaces one with the same key. */
   route(key: string, handler: FakeRouteDefinition): void
+  /**
+   * The requests to a route, in order, such as `received('POST /users')` or `received('GET /users/:id')`.
+   * A filter keeps the requests that sent the given data, headers or partial props.
+   */
+  received(route: string, filter?: FakeRequestFilter): FakeRequestLog[]
 }
 
 /** Browsers give up after 20 redirects, and so does the fake server. */
@@ -193,7 +209,7 @@ type CompiledRoute = {
 const isFakeRoute = (value: unknown): value is FakeRoute =>
   typeof value === 'object' && value !== null && typeof (value as FakeRoute).validate === 'function'
 
-const compileRoute = (key: string, handler: FakeRouteDefinition): CompiledRoute => {
+const compileRoute = (key: string): Omit<CompiledRoute, 'handler'> => {
   const [method, path] = key.trim().includes(' ') ? key.trim().split(/\s+/, 2) : ['GET', key.trim()]
 
   if (!path.startsWith('/') || /[?#]/.test(path)) {
@@ -217,7 +233,7 @@ const compileRoute = (key: string, handler: FakeRouteDefinition): CompiledRoute 
     })
     .join('/')
 
-  return { key, method: method.toLowerCase(), pattern: new RegExp(`^${source}/?$`), names, handler }
+  return { key, method: method.toLowerCase(), pattern: new RegExp(`^${source}/?$`), names }
 }
 
 const wait = (ms: number, signal?: AbortSignal) =>
@@ -286,7 +302,7 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
   const requests: FakeRequestLog[] = []
 
   const route = (key: string, handler: FakeRouteDefinition) => {
-    const route = compileRoute(key, handler)
+    const route = { ...compileRoute(key), handler }
 
     compiled.set(`${route.method} ${route.pattern.source}`, route)
   }
@@ -643,9 +659,26 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
     }
   }
 
+  const received = (key: string, { data, headers, partial }: FakeRequestFilter = {}): FakeRequestLog[] => {
+    const { method, pattern } = compileRoute(key)
+    const expectedHeaders = Object.entries(normalizeHeaders(headers))
+    const expectedPartial = partial && [...partial].sort()
+
+    return requests.filter(
+      (request) =>
+        request.method === method &&
+        request.url.origin === window.location.origin &&
+        pattern.test(routePath(request.url)) &&
+        Object.entries(data ?? {}).every(([name, value]) => isEqual(request.data[name], value)) &&
+        expectedHeaders.every(([name, value]) => request.headers[name] === value) &&
+        (!expectedPartial || isEqual([...(request.partial?.only ?? [])].sort(), expectedPartial)),
+    )
+  }
+
   return {
     requests,
     route,
+    received,
     async request(config) {
       const processed = await http.processRequest(config)
 

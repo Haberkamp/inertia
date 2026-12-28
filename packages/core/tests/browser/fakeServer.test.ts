@@ -72,6 +72,45 @@ describe('fake server', () => {
     ])
   })
 
+  it('finds the requests a route received, filtered by data, headers and partial props', async () => {
+    const server = createFakeServer({
+      'POST /orders/:id/items': back(),
+      'GET /orders/:id': { component: 'Orders/Show', props: { order: { id: 1 }, items: [], total: 0 } },
+    })
+
+    start(server, makePage({ component: 'Orders/Show', url: '/orders/1' }))
+    router.post('/orders/1/items', { sku: 'A-1', options: { size: 'M' } }, { headers: { 'X-Socket-Id': '123.456' } })
+    await flush()
+    router.post('/orders/2/items/', { sku: 'B-2', options: { size: 'L' } })
+    await flush()
+    router.reload({ only: ['total', 'items'] })
+    await flush()
+
+    // The key is a route pattern; the back() redirects and the reload are GETs, which it doesn't match
+    expect(server.received('POST /orders/:id/items').map((request) => request.path)).toEqual([
+      '/orders/1/items',
+      '/orders/2/items/',
+    ])
+    expect(server.received('POST /orders/2/items').map((request) => request.data.sku)).toEqual(['B-2'])
+    expect(server.received('PUT /orders/:id/items')).toEqual([])
+
+    // Data fields compare deeply, and fields left out of the filter may have any value
+    expect(server.received('POST /orders/:id/items', { data: { options: { size: 'M' } } })).toHaveLength(1)
+    expect(server.received('POST /orders/:id/items', { data: { options: {} } })).toEqual([])
+    expect(server.received('POST /orders/:id/items', { data: { quantity: undefined, sku: 'B-2' } })).toHaveLength(1)
+
+    // Header names match in any case
+    expect(server.received('POST /orders/:id/items', { headers: { 'x-socket-id': '123.456' } })).toHaveLength(1)
+    expect(server.received('POST /orders/:id/items', { headers: { 'X-SOCKET-ID': '123.456' } })).toHaveLength(1)
+    expect(server.received('POST /orders/:id/items', { headers: { 'X-Socket-Id': '999' } })).toEqual([])
+
+    // A key without a method means GET; partial props match in any order, but not a subset
+    expect(server.received('/orders/:id')).toHaveLength(3)
+    expect(server.received('/orders/1', { partial: ['items', 'total'] })).toHaveLength(1)
+    expect(server.received('GET /orders/1', { partial: ['items'] })).toEqual([])
+    expect(server.received('GET /orders/1', { headers: { 'X-Inertia-Partial-Data': 'total,items' } })).toHaveLength(1)
+  })
+
   it('redirects back with validation errors', async () => {
     const onError = vi.fn()
     const onSuccess = vi.fn()
