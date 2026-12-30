@@ -240,6 +240,20 @@ describe('fake server', () => {
     expect(swaps.map((page) => page.component)).toEqual(['Home'])
   })
 
+  it('drops a request as soon as it is aborted, even when the route never answers', async () => {
+    const onCancel = vi.fn()
+    const server = createFakeServer({ 'GET /hangs': () => new Promise(() => {}) })
+
+    start(server, makePage())
+    router.visit('/hangs', { onCancel })
+    await flush()
+    router.cancelAll()
+    await flush()
+
+    expect(onCancel).toHaveBeenCalled()
+    expect(server.received('GET /hangs')).toMatchObject([{ cancelled: true }])
+  })
+
   it('answers Precognition requests', async () => {
     const server = createFakeServer({
       'POST /users': ({ data }) => (data.name ? redirect('/users/1') : errors({ name: 'The name field is required.' })),

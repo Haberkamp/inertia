@@ -32,6 +32,8 @@ export interface FakeRequest {
 export interface FakeRequestLog extends FakeRequest {
   /** The status the fake server responded with. */
   status: number
+  /** Whether the request was aborted before the server answered it. */
+  cancelled: boolean
 }
 
 /** A page for Inertia to render. Missing fields are filled in from the request. */
@@ -245,6 +247,23 @@ const wait = (ms: number, signal?: AbortSignal) =>
       reject(new HttpCancelledError('Request was cancelled'))
     })
   })
+
+/** Settles like the promise, or rejects once the signal aborts, the way a browser drops a request mid-flight. */
+const untilAborted = <T>(promise: Promise<T>, signal: AbortSignal | undefined, url: string): Promise<T> =>
+  signal
+    ? Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          const cancel = () => reject(new HttpCancelledError('Request was cancelled', url))
+
+          if (signal.aborted) {
+            cancel()
+          }
+
+          signal.addEventListener('abort', cancel, { once: true })
+        }),
+      ])
+    : promise
 
 const decodeParam = (value: string): string => {
   try {
@@ -578,7 +597,7 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
     )
 
   const log = (request: FakeRequest, status: number) => {
-    requests.push({ ...request, status })
+    requests.push({ ...request, status, cancelled: false })
   }
 
   const handle = async (config: HttpRequestConfig): Promise<HttpResponse> => {
@@ -596,7 +615,7 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
     Object.entries(config.params ?? {}).forEach(([key, value]) => url.searchParams.set(key, String(value)))
 
     const request = createRequest(config, method, url)
-    const entry: FakeRequestLog = { ...request, status: 404 }
+    const entry: FakeRequestLog = { ...request, status: 404, cancelled: false }
 
     requests.push(entry)
 
@@ -628,13 +647,8 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
     entry.params = matched.params
 
     try {
-      const result = await runRoute(matched.route.handler, routed)
-
-      if (config.signal?.aborted) {
-        throw new HttpCancelledError('Request was cancelled', config.url)
-      }
-
-      const response = await respondTo(routed, result)
+      const result = await untilAborted(runRoute(matched.route.handler, routed), config.signal, config.url)
+      const response = await untilAborted(respondTo(routed, result), config.signal, config.url)
       entry.status =
         request.inertia &&
         !request.precognitive &&
@@ -648,6 +662,7 @@ export function createFakeServer(routes: FakeRoutes = {}, { delay = 0 }: FakeSer
       return response
     } catch (error) {
       if (error instanceof HttpCancelledError) {
+        entry.cancelled = true
         throw error
       }
 
