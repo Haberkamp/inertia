@@ -18,6 +18,11 @@
      * Without one, requests go to the network as usual.
      */
     server?: HttpClient
+    /**
+     * Shows the app's URL in the browser's address bar while it's mounted, for code that reads
+     * `window.location`. See `TestScopeOptions.addressBar`.
+     */
+    addressBar?: boolean
     defaultLayout?: (name: string, page: Page) => unknown
     /** Rendered instead of the page component, for stories and tests of a single component. */
     children?: Snippet

@@ -14,7 +14,7 @@
 
   // The scope has to exist before <App> renders, as that's when the router initializes
   // svelte-ignore state_referenced_locally
-  testScopes.acquire(owner, { url: props.page?.url ?? '/', server: props.server })
+  testScopes.acquire(owner, { url: props.page?.url ?? '/', server: props.server, addressBar: props.addressBar })
 
   onMount(() => {
     testScopes.mount(owner)
